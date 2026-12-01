@@ -9,6 +9,9 @@
 #include "../Helpers/vr_blockqueue.h"
 
 #include <DirectXMath.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <filesystem>
 #include <memory>
 #include "nlohmann/json.hpp"
@@ -17,6 +20,307 @@
 
 // Matches driver_aapvr.
 static constexpr uint64_t k_UniverseId = 30;
+
+// Produces smooth device-local angular velocity (rad/s) for SteamVR pose
+// prediction and keeps quaternion sign continuous across PVR's q / -q
+// double-cover flips.
+//
+// SteamVR predicts vr::DriverPose_t::qRotation using vecAngularVelocity in the
+// device's local frame (q * exp(0.5 * dt * w)). Pimax PVR's reported
+// AngularVelocity is smooth gyro-derived angular velocity in head-local space,
+// EXCEPT its XZ components are rotated around Y by a constant tracking-origin /
+// recenter yaw offset R_y(theta) (which rotates pitch into roll or inverted
+// pitch while leaving Y/yaw exact). Differentiating PVR's orientation directly
+// fixes the axes, but PVR's orientation timestamps have ~0.4 ms jitter that
+// turns into visible velocity spikes during fast turns.
+//
+// Instead, we calibrate the constant XZ rotation R_y(theta) online against a
+// time-aligned (~8 ms) orientation derivative, then rotate PVR's smooth gyro
+// vector by R_y(theta). Before lock (first ~30 ms of pitch/roll motion or
+// briefly after a recenter), XZ smoothly falls back to an EMA-filtered
+// orientation derivative while Y uses PVR's exact yaw gyro immediately.
+class LocalAngularVelocityEstimator {
+public:
+	void Reset() {
+		ResetHistory();
+		ResetCalibration();
+	}
+
+	void ResetHistory() {
+		count = 0;
+		head = 0;
+		haveSmoothedDiff = false;
+		smoothedDiff = {0.0, 0.0, 0.0};
+		lastVelocity = {0.0, 0.0, 0.0};
+	}
+
+	void ResetCalibration() {
+		calCosSum = 0.0;
+		calSinSum = 0.0;
+		calWeight = 0.0;
+		calMismatchCount = 0;
+		gyroBlend = 0.0;
+		yAxisTrusted = true;
+		yMismatchCount = 0;
+	}
+
+	void Update(double timeSeconds, vr::HmdQuaternion_t& q, const pvrVector3f& pvrAngularVelocity, double outVelocity[3]) {
+		const double norm = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+		if (!(norm > 1e-9) || !std::isfinite(norm) || !std::isfinite(timeSeconds)) {
+			Reset();
+			outVelocity[0] = outVelocity[1] = outVelocity[2] = 0.0;
+			return;
+		}
+		q.x /= norm;
+		q.y /= norm;
+		q.z /= norm;
+		q.w /= norm;
+
+		double dtLatest = 0.002;
+		if (count > 0) {
+			const Sample& latest = samples[head];
+			// Keep quaternion sign continuous across PVR q / -q flips.
+			const double dot = latest.q.x * q.x + latest.q.y * q.y + latest.q.z * q.z + latest.q.w * q.w;
+			if (dot < 0.0) {
+				q.x = -q.x;
+				q.y = -q.y;
+				q.z = -q.z;
+				q.w = -q.w;
+			}
+			dtLatest = timeSeconds - latest.t;
+			if (dtLatest < -0.1 || dtLatest > 0.1) {
+				ResetHistory();
+				dtLatest = 0.002;
+			} else if (dtLatest <= 1e-6) {
+				outVelocity[0] = lastVelocity[0];
+				outVelocity[1] = lastVelocity[1];
+				outVelocity[2] = lastVelocity[2];
+				return;
+			}
+		}
+
+		// Pick the newest buffered sample at least kTargetWindowSeconds old
+		// (~8 ms = 4 ticks at 500 Hz). Centered at t - 4 ms, this matches the
+		// ~4 ms group delay of PVR's AngularVelocity for accurate calibration.
+		const Sample* ref = nullptr;
+		if (count > 0) {
+			for (size_t i = 0; i < count; ++i) {
+				const size_t idx = (head + kCapacity - i) % kCapacity;
+				const double dt = timeSeconds - samples[idx].t;
+				if (dt > 0.1) {
+					break;
+				}
+				ref = &samples[idx];
+				if (dt >= kTargetWindowSeconds) {
+					break;
+				}
+			}
+		}
+
+		double wx = 0.0, wy = 0.0, wz = 0.0;
+		bool haveDiff = false;
+		bool haveCalWindow = false;
+		bool discontinuous = false;
+		if (ref) {
+			const double dt = timeSeconds - ref->t;
+			if (dt > 1e-4) {
+				// Local relative rotation: dq = conj(ref->q) * q.
+				double dx = ref->q.w * q.x - ref->q.x * q.w - ref->q.y * q.z + ref->q.z * q.y;
+				double dy = ref->q.w * q.y + ref->q.x * q.z - ref->q.y * q.w - ref->q.z * q.x;
+				double dz = ref->q.w * q.z - ref->q.x * q.y + ref->q.y * q.x - ref->q.z * q.w;
+				double dw = ref->q.w * q.w + ref->q.x * q.x + ref->q.y * q.y + ref->q.z * q.z;
+				if (dw < 0.0) {
+					dx = -dx;
+					dy = -dy;
+					dz = -dz;
+					dw = -dw;
+				}
+				const double sinHalf = std::sqrt(dx * dx + dy * dy + dz * dz);
+				const double angle = sinHalf > 1e-9 ? 2.0 * std::atan2(sinHalf, dw) : 2.0 * sinHalf;
+				const double omegaMag = angle / dt;
+				if (omegaMag > kMaxPlausibleAngularSpeed) {
+					discontinuous = true;
+				} else {
+					const double scale = sinHalf > 1e-9 ? (omegaMag / sinHalf) : (2.0 / dt);
+					wx = dx * scale;
+					wy = dy * scale;
+					wz = dz * scale;
+					haveDiff = true;
+					haveCalWindow = (dt >= kMinCalWindowSeconds && dt <= 0.04);
+				}
+			}
+		}
+
+		if (discontinuous) {
+			ResetHistory();
+			ResetCalibration();
+		}
+
+		if (count == 0) {
+			head = 0;
+			count = 1;
+		} else {
+			head = (head + 1) % kCapacity;
+			if (count < kCapacity) {
+				++count;
+			}
+		}
+		samples[head] = {timeSeconds, q};
+
+		if (haveDiff) {
+			if (!haveSmoothedDiff) {
+				smoothedDiff = {wx, wy, wz};
+				haveSmoothedDiff = true;
+			} else {
+				const double alpha = 1.0 - std::exp(-dtLatest / kFallbackEmaTauSeconds);
+				smoothedDiff[0] += alpha * (wx - smoothedDiff[0]);
+				smoothedDiff[1] += alpha * (wy - smoothedDiff[1]);
+				smoothedDiff[2] += alpha * (wz - smoothedDiff[2]);
+			}
+		}
+
+		const double px = static_cast<double>(pvrAngularVelocity.x);
+		const double py = static_cast<double>(pvrAngularVelocity.y);
+		const double pz = static_cast<double>(pvrAngularVelocity.z);
+		const double pMagSq = px * px + py * py + pz * pz;
+		const bool pvrValid =
+			std::isfinite(px) && std::isfinite(py) && std::isfinite(pz) &&
+			pMagSq <= (kMaxPlausibleAngularSpeed * kMaxPlausibleAngularSpeed);
+
+		// Verify Y-axis gyro sanity whenever yawing noticeably.
+		if (haveCalWindow && pvrValid && std::fabs(wy) > 0.35) {
+			const double yTol = (std::max)(0.5, 0.5 * std::fabs(wy));
+			if (std::fabs(py - wy) > yTol) {
+				if (++yMismatchCount >= 6) {
+					yAxisTrusted = false;
+				}
+			} else {
+				yMismatchCount = 0;
+				yAxisTrusted = true;
+			}
+		}
+
+		// Calibrate the constant XZ rotation R_y(theta) mapping PVR's smooth
+		// gyro into true device-local angular velocity.
+		if (haveCalWindow && pvrValid) {
+			const double pXZ = std::sqrt(px * px + pz * pz);
+			const double qXZ = std::sqrt(wx * wx + wz * wz);
+			const double maxXZ = (std::max)(pXZ, qXZ);
+			const double yDiff = std::fabs(py - wy);
+			const double yAllow = (std::max)(0.45, 0.35 * (std::max)(std::fabs(py), std::fabs(wy)));
+
+			if (pXZ >= kMinCalSpeed && qXZ >= kMinCalSpeed &&
+				std::fabs(pXZ - qXZ) <= 0.35 * maxXZ &&
+				yDiff <= yAllow) {
+				const double dotXZ = px * wx + pz * wz;
+				const double crossXZ = pz * wx - px * wz;
+				const double denom = pXZ * qXZ;
+				const double unitCos = dotXZ / denom;
+				const double unitSin = crossXZ / denom;
+
+				// Detect external recenter (sudden jump in theta).
+				const double calMag = std::sqrt(calCosSum * calCosSum + calSinSum * calSinSum);
+				if (calWeight >= kLockWeight && calMag > 1e-6) {
+					const double curC = calCosSum / calMag;
+					const double curS = calSinSum / calMag;
+					const double cosErr = curC * unitCos + curS * unitSin;
+					if (cosErr < 0.85) {
+						if (++calMismatchCount >= 4) {
+							ResetCalibration();
+						}
+					} else {
+						calMismatchCount = 0;
+					}
+				}
+
+				if (calMismatchCount == 0) {
+					if (calWeight > kMaxCalWeight) {
+						calCosSum *= kCalDecay;
+						calSinSum *= kCalDecay;
+						calWeight *= kCalDecay;
+					}
+					const double w = (std::min)(3.0, (std::min)(pXZ, qXZ));
+					calCosSum += w * unitCos;
+					calSinSum += w * unitSin;
+					calWeight += w;
+				}
+			}
+		}
+
+		const double calMag = std::sqrt(calCosSum * calCosSum + calSinSum * calSinSum);
+		const bool isLocked = pvrValid && yAxisTrusted && (calWeight >= kLockWeight) && (calMag >= 0.5 * calWeight);
+		const double blendStep = (std::min)(1.0, (std::max)(0.0, dtLatest / kGyroBlendSeconds));
+		if (isLocked) {
+			gyroBlend = (std::min)(1.0, gyroBlend + blendStep);
+		} else {
+			gyroBlend = (std::max)(0.0, gyroBlend - blendStep);
+		}
+
+		double outX = haveSmoothedDiff ? smoothedDiff[0] : 0.0;
+		double outY = (pvrValid && yAxisTrusted) ? py : (haveSmoothedDiff ? smoothedDiff[1] : 0.0);
+		double outZ = haveSmoothedDiff ? smoothedDiff[2] : 0.0;
+
+		if (pvrValid && calMag > 1e-6 && gyroBlend > 0.0) {
+			const double c = calCosSum / calMag;
+			const double s = calSinSum / calMag;
+			const double gyroX = c * px + s * pz;
+			const double gyroZ = -s * px + c * pz;
+			if (!haveSmoothedDiff) {
+				outX = gyroX;
+				outZ = gyroZ;
+			} else {
+				outX += gyroBlend * (gyroX - outX);
+				outZ += gyroBlend * (gyroZ - outZ);
+			}
+		}
+
+		lastVelocity = {outX, outY, outZ};
+		outVelocity[0] = outX;
+		outVelocity[1] = outY;
+		outVelocity[2] = outZ;
+	}
+
+	bool IsGyroCalibrated() const {
+		const double calMag = std::sqrt(calCosSum * calCosSum + calSinSum * calSinSum);
+		return (calWeight >= kLockWeight) && (calMag >= 0.5 * calWeight);
+	}
+
+	double CalibratedThetaRadians() const {
+		return std::atan2(calSinSum, calCosSum);
+	}
+
+private:
+	struct Sample {
+		double t;
+		vr::HmdQuaternion_t q;
+	};
+
+	static constexpr size_t kCapacity = 16;
+	static constexpr double kTargetWindowSeconds = 0.008;
+	static constexpr double kMinCalWindowSeconds = 0.005;
+	static constexpr double kFallbackEmaTauSeconds = 0.006;
+	static constexpr double kGyroBlendSeconds = 0.025;
+	static constexpr double kMaxPlausibleAngularSpeed = 40.0;
+	static constexpr double kMinCalSpeed = 0.15;
+	static constexpr double kLockWeight = 2.0;
+	static constexpr double kMaxCalWeight = 40.0;
+	static constexpr double kCalDecay = 0.99;
+
+	std::array<Sample, kCapacity> samples = {};
+	size_t count = 0;
+	size_t head = 0;
+	bool haveSmoothedDiff = false;
+	std::array<double, 3> smoothedDiff = {0.0, 0.0, 0.0};
+	std::array<double, 3> lastVelocity = {0.0, 0.0, 0.0};
+
+	double calCosSum = 0.0;
+	double calSinSum = 0.0;
+	double calWeight = 0.0;
+	int calMismatchCount = 0;
+	double gyroBlend = 0.0;
+	bool yAxisTrusted = true;
+	int yMismatchCount = 0;
+};
 
 // A driver for Pimax Crystal controllers.
 class PimaxCrystalControllerDriver : public vr::ITrackedDeviceServerDriver {
@@ -283,9 +587,11 @@ public:
 				pose.vecVelocity[0] = poseState.LinearVelocity.x;
 				pose.vecVelocity[1] = poseState.LinearVelocity.y;
 				pose.vecVelocity[2] = poseState.LinearVelocity.z;
-				pose.vecAngularVelocity[0] = poseState.AngularVelocity.x;
-				pose.vecAngularVelocity[1] = poseState.AngularVelocity.y;
-				pose.vecAngularVelocity[2] = poseState.AngularVelocity.z;
+				if (poseState.StatusFlags & pvrStatus_OrientationTracked) {
+					angularVelocityEstimator.Update(poseState.TimeInSeconds, pose.qRotation, poseState.AngularVelocity, pose.vecAngularVelocity);
+				} else {
+					angularVelocityEstimator.Reset();
+				}
 
 				// Add the offset to align with the controller model.
 				DirectX::XMVECTOR position, orientation, scale;
@@ -311,6 +617,7 @@ public:
 		vr::DriverPose_t pose = {};
 		pose.qWorldFromDriverRotation.w = pose.qDriverFromHeadRotation.w = pose.qRotation.w = 1.0;
 		isConnected = false;
+		angularVelocityEstimator.Reset();
 		pose.result = vr::TrackingResult_Running_OutOfRange;
 		vr::VRServerDriverHost()->TrackedDevicePoseUpdated(deviceIndex, pose, sizeof(pose));
 	}
@@ -342,6 +649,7 @@ private:
 	bool isConnected = false;
 
 	DirectX::XMMATRIX poseOffset = DirectX::XMMatrixIdentity();
+	LocalAngularVelocityEstimator angularVelocityEstimator;
 };
 
 
@@ -590,6 +898,7 @@ void PimaxSlamDriver::PvrTrackingThread() {
 	
 	bool hasRecentered = false;
 	double trackingSinceTime = 0;
+	LocalAngularVelocityEstimator headAngularVelocity;
 
 	while (true) {
 		WaitForSingleObject(timer, 100);
@@ -611,6 +920,7 @@ void PimaxSlamDriver::PvrTrackingThread() {
 		}
 		
 		// Recenter after fully tracking for two seconds
+		bool justRecentered = false;
 		if(!hasRecentered && GetHeadsetConfig().recenterPimaxPlayspace && pvrNow - trackingSinceTime > 2){
 			// Doing an auto-recenter is not ideal, but it's better than PVR spawning us in the middle of nowhere.
 			// Players tend to start from a similar location at every boot.
@@ -618,6 +928,7 @@ void PimaxSlamDriver::PvrTrackingThread() {
 			pvr_recenterTrackingOrigin(GetPvrSession());
 			DriverLog("Recentered PVR tracking");
 			hasRecentered = true;
+			justRecentered = true;
 		}
 
 		// Update the headset pose.
@@ -639,14 +950,17 @@ void PimaxSlamDriver::PvrTrackingThread() {
 				pose.vecVelocity[1] = trackingState.HeadPose.LinearVelocity.y;
 				pose.vecVelocity[2] = trackingState.HeadPose.LinearVelocity.z;
 
-				pose.vecAngularVelocity[0] = trackingState.HeadPose.AngularVelocity.x;
-				pose.vecAngularVelocity[1] = trackingState.HeadPose.AngularVelocity.y;
-				pose.vecAngularVelocity[2] = trackingState.HeadPose.AngularVelocity.z;
+				headAngularVelocity.Update(trackingState.HeadPose.TimeInSeconds, pose.qRotation, trackingState.HeadPose.AngularVelocity, pose.vecAngularVelocity);
 
 				pose.poseTimeOffset = trackingState.HeadPose.TimeInSeconds - pvrNow;
 
 				pose.poseIsValid = true;
 				pose.result = vr::TrackingResult_Running_OK;
+			} else {
+				headAngularVelocity.Reset();
+			}
+			if (justRecentered) {
+				headAngularVelocity.Reset();
 			}
 			vr::VRServerDriverHost()->TrackedDevicePoseUpdated(deviceIndex, pose, sizeof(pose));
 		}
