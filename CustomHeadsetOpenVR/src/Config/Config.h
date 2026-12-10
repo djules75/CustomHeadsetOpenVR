@@ -785,6 +785,13 @@ public:
 	double smoothAmount = 0.66;
 	// additional eye rotation offset in degrees to apply on top of the headset's eye rotation
 	double eyeRotationOffset = 0.0;
+	// optional asymmetric per-edge half-FOV caps in degrees (0 = disabled)
+	double maxFovOuter = 0.0;
+	double maxFovInner = 0.0;
+	double maxFovTop = 0.0;
+	double maxFovBottom = 0.0;
+	// if true, clamp each edge to physical display panel bounds even when headset fovClamping is false
+	bool clampToPanel = false;
 };
 
 // global config object

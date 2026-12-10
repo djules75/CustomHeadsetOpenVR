@@ -394,24 +394,61 @@ void RadialBezierDistortionProfile::Initialize(){
 	halfFovBottomY = std::min(halfFovBottomY, SampleFromPointsInverse(distortionsSmoothBlue, radiusBottom));
 	
 	// limit to max fov
+	if(HasCustomFovLimits()){
+		// Apply per-edge limits independently so trimming outer/top/bottom preserves maximal nasal stereo overlap.
+		if(maxFovOuter > 0.0f){
+			halfFovOuterX = std::min(halfFovOuterX, maxFovOuter);
+		}
+		if(maxFovInner > 0.0f){
+			halfFovInnerX = std::min(halfFovInnerX, maxFovInner);
+		}
+		if(maxFovTop > 0.0f){
+			halfFovTopY = std::min(halfFovTopY, maxFovTop);
+		}
+		if(maxFovBottom > 0.0f){
+			halfFovBottomY = std::min(halfFovBottomY, maxFovBottom);
+		}
+		// Still honor headset maxFovX/maxFovY as an upper ceiling, trimming outer first horizontally to keep stereo overlap.
+		float totalX = halfFovOuterX + halfFovInnerX;
+		if(totalX > maxFovX && maxFovX > 0.0f){
+			float excessX = totalX - maxFovX;
+			float trimOuter = std::min(excessX, std::max(0.0f, halfFovOuterX - halfFovInnerX));
+			halfFovOuterX -= trimOuter;
+			excessX -= trimOuter;
+			if(excessX > 0.0f){
+				float ratio = maxFovX / (halfFovOuterX + halfFovInnerX);
+				halfFovOuterX *= ratio;
+				halfFovInnerX *= ratio;
+			}
+		}
+		float totalY = halfFovTopY + halfFovBottomY;
+		if(totalY > maxFovY && maxFovY > 0.0f){
+			float ratio = maxFovY / totalY;
+			halfFovTopY *= ratio;
+			halfFovBottomY *= ratio;
+		}
+	}else{
+		float fovX = halfFovOuterX + halfFovInnerX;
+		float fovY = halfFovTopY + halfFovBottomY;
+		if(fovClamping){
+			fovX = std::min(fovX, maxFovX);
+			fovY = std::min(fovY, maxFovY);
+		}else{
+			fovX = maxFovX;
+			fovY = maxFovY;
+		}
+		float multiplierX = fovX / (halfFovOuterX + halfFovInnerX);
+		float multiplierY = fovY / (halfFovTopY + halfFovBottomY);
+		halfFovOuterX *= multiplierX;
+		halfFovInnerX *= multiplierX;
+		halfFovTopY *= multiplierY;
+		halfFovBottomY *= multiplierY;
+	}
 	float fovX = halfFovOuterX + halfFovInnerX;
 	float fovY = halfFovTopY + halfFovBottomY;
-	if(fovClamping){
-		fovX = std::min(fovX, maxFovX);
-		fovY = std::min(fovY, maxFovY);
-	}else{
-		fovX = maxFovX;
-		fovY = maxFovY;
-	}
-	float multiplierX = fovX / (halfFovOuterX + halfFovInnerX);
-	float multiplierY = fovY / (halfFovTopY + halfFovBottomY);
-	halfFovOuterX *= multiplierX;
-	halfFovInnerX *= multiplierX;
-	halfFovTopY *= multiplierY;
-	halfFovBottomY *= multiplierY;
 	
 	// halfFovY = halfFovX;
-	DriverLog("FOV: %fx%f", fovX * 2, fovY * 2);
+	DriverLog("FOV: %fx%f", fovX, fovY);
 	DriverLog("FOV Halfs: Outer: %f, Inner: %f, Top: %f, Bottom: %f", halfFovOuterX, halfFovInnerX, halfFovTopY, halfFovBottomY);
 	// halfFovX = 20;
 	// halfFovY = 20;
@@ -425,35 +462,47 @@ void RadialBezierDistortionProfile::Initialize(){
 		distortionsSmoothBlue[i].degree  = std::tan(distortionsSmoothBlue[i].degree  * kPi / 180.0f);
 	}
 	
-	// calculate tangents for the edges of the input screen
+	// calculate true asymmetric tangent spans for isotropic 1:1 center pixel density
 	maxHalfFovX = std::max(halfFovOuterX, halfFovInnerX);
 	maxHalfFovY = std::max(halfFovTopY, halfFovBottomY);
-	float edgeTanX = std::tan(maxHalfFovX * kPi / 180.0f);
-	float edgeTanY = std::tan(maxHalfFovY * kPi / 180.0f);
+	float outerTanX = std::tan(halfFovOuterX * kPi / 180.0f);
+	float innerTanX = std::tan(halfFovInnerX * kPi / 180.0f);
+	float topTanY = std::tan(halfFovTopY * kPi / 180.0f);
+	float bottomTanY = std::tan(halfFovBottomY * kPi / 180.0f);
+	float totalTanX = outerTanX + innerTanX;
+	float totalTanY = topTanY + bottomTanY;
+	float edgeTanX = std::max(outerTanX, innerTanX);
+	float edgeTanY = std::max(topTanY, bottomTanY);
 	
 	// calculate the maximum output percentage for the edge of the output
 	float maxOutputPercentageX = SampleFromPoints(distortionsSmoothGreen, edgeTanX);
 	float maxOutputPercentageY = SampleFromPoints(distortionsSmoothGreen, edgeTanY);
-	// calculate the maximum ratio between input and output image pixels
-	float maxInputOutputRatioX = 0.0f;
-	float maxInputOutputRatioY = 0.0f;
+	// calculate the maximum panel-percent per tangent unit within the active frustum
+	float maxSlopeX = 0.0f;
+	float maxSlopeY = 0.0f;
 	for(size_t i = 0; i < distortionsSmoothGreen.size() - 1; i++){
 		DistortionPoint prevPoint = distortionsSmoothGreen[i];
 		DistortionPoint nextPoint = distortionsSmoothGreen[i + 1];
-		float inputOutputRatioX = (nextPoint.position - prevPoint.position) / maxOutputPercentageX / ((nextPoint.degree - prevPoint.degree) / edgeTanX);
-		maxInputOutputRatioX = std::max(maxInputOutputRatioX, inputOutputRatioX);
-		float inputOutputRatioY = (nextPoint.position - prevPoint.position) / maxOutputPercentageY / ((nextPoint.degree - prevPoint.degree) / edgeTanY);
-		maxInputOutputRatioY = std::max(maxInputOutputRatioY, inputOutputRatioY);
-		// DriverLog("distortion ratio: %f", inputOutputRatio);
+		float dTan = nextPoint.degree - prevPoint.degree;
+		if(dTan <= 1e-6f) continue;
+		float slope = (nextPoint.position - prevPoint.position) / dTan;
+		if(prevPoint.degree <= edgeTanX){
+			maxSlopeX = std::max(maxSlopeX, slope);
+		}
+		if(prevPoint.degree <= edgeTanY){
+			maxSlopeY = std::max(maxSlopeY, slope);
+		}
 	}
+	float maxInputOutputRatioX = maxSlopeX * (totalTanX * 0.5f) / maxOutputPercentageX;
+	float maxInputOutputRatioY = maxSlopeY * (totalTanY * 0.5f) / maxOutputPercentageY;
 	
 	// calculate the resolution of the output screen that is actually used based on the maximum output percentage for the given fov
 	float usedOutputScreenResolutionX = maxOutputPercentageX / 100.0f * resolution;
 	float usedOutputScreenResolutionY = maxOutputPercentageY / 100.0f * resolution;
 	DriverLog("Used output screen resolution: %fx%f", usedOutputScreenResolutionX, usedOutputScreenResolutionY);
-	// calculate the required input resoltions required to get 1:1 distortion in the most distorted spot
-	float desiredInputResolutionX = maxInputOutputRatioX * usedOutputScreenResolutionX;
-	float desiredInputResolutionY = maxInputOutputRatioY * usedOutputScreenResolutionY;
+	// calculate the required input resolutions for true 1:1 isotropic pixel density across the actual asymmetric frustum
+	float desiredInputResolutionX = maxSlopeX * (resolution / 200.0f) * totalTanX;
+	float desiredInputResolutionY = maxSlopeY * (resolution / 200.0f) * totalTanY;
 	recommendedRenderWidth = (uint32_t)(desiredInputResolutionX);
 	recommendedRenderHeight = (uint32_t)(desiredInputResolutionY);
 	

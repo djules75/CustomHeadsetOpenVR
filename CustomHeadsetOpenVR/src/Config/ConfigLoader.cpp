@@ -587,6 +587,21 @@ DistortionProfileConfig ConfigLoader::ParseDistortionConfig(std::string name){
 		if(data["eyeRotationOffset"].is_number()){
 			profile.eyeRotationOffset = data["eyeRotationOffset"].get<double>();
 		}
+		if(data["maxFovOuter"].is_number()){
+			profile.maxFovOuter = data["maxFovOuter"].get<double>();
+		}
+		if(data["maxFovInner"].is_number()){
+			profile.maxFovInner = data["maxFovInner"].get<double>();
+		}
+		if(data["maxFovTop"].is_number()){
+			profile.maxFovTop = data["maxFovTop"].get<double>();
+		}
+		if(data["maxFovBottom"].is_number()){
+			profile.maxFovBottom = data["maxFovBottom"].get<double>();
+		}
+		if(data["clampToPanel"].is_boolean()){
+			profile.clampToPanel = data["clampToPanel"].get<bool>();
+		}
 		return profile;
 	}catch(const std::exception& e){
 		DriverLog("Failed to parse distortion profile: %s", e.what());
@@ -828,6 +843,11 @@ void ConfigLoader::WriteInfo(){
 				profileJson["offsetY"] = profile.offsetY;
 			}
 			profileJson["eyeRotationOffset"] = profile.eyeRotationOffset;
+			if(profile.maxFovOuter > 0.0) profileJson["maxFovOuter"] = profile.maxFovOuter;
+			if(profile.maxFovInner > 0.0) profileJson["maxFovInner"] = profile.maxFovInner;
+			if(profile.maxFovTop > 0.0) profileJson["maxFovTop"] = profile.maxFovTop;
+			if(profile.maxFovBottom > 0.0) profileJson["maxFovBottom"] = profile.maxFovBottom;
+			if(profile.clampToPanel) profileJson["clampToPanel"] = profile.clampToPanel;
 			distortionProfilesJson[profile.name] = profileJson;
 		}
 		infoFile << data.dump(1, '\t');

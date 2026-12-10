@@ -39,6 +39,16 @@ public:
 	bool fovClamping = true;
 	// additional eye rotation offset in degrees to apply on top of the headset's eye rotation. this can be used to match existing profiles when a new one is asymmetric.
 	float eyeRotationOffset = 0.0f;
+	// optional asymmetric per-edge half-FOV caps in degrees (0 = disabled). Trimming only maxFovOuter reduces pixel count while preserving maximal nasal stereo overlap.
+	float maxFovOuter = 0.0f;
+	float maxFovInner = 0.0f;
+	float maxFovTop = 0.0f;
+	float maxFovBottom = 0.0f;
+	// if true, clamp each edge to the physical display panel bounds even when headset fovClamping is false
+	bool clampToPanel = false;
+	bool HasCustomFovLimits() const {
+		return clampToPanel || maxFovOuter > 0.0f || maxFovInner > 0.0f || maxFovTop > 0.0f || maxFovBottom > 0.0f;
+	}
 	
 	
 	

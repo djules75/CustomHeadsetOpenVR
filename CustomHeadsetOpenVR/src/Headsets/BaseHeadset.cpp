@@ -666,8 +666,8 @@ void BaseHeadsetShim::UpdateSettings(){
 			maxFovConstructor.profile->GetProjectionRaw(vr::Eye_Left, &leftEyeLeft, &leftEyeRight, &leftEyeBottom, &leftEyeTop);
 			double renderFovMaxX = (std::atan(leftEyeRight) - std::atan(leftEyeLeft)) * 180.0 / kPi;
 			double renderFovMaxY = (std::atan(leftEyeTop) - std::atan(leftEyeBottom)) * 180.0 / kPi;
-			// When FOV clamping is disabled, multiply the test instance results by 1.1
-			if(!GetConfig().fovClamping){
+			// When FOV clamping is disabled (and the profile doesn't specify explicit limits), multiply by 1.1
+			if(!GetConfig().fovClamping && !maxFovConstructor.profile->HasCustomFovLimits()){
 				renderFovMaxX *= 1.1;
 				renderFovMaxY *= 1.1;
 			}

@@ -683,6 +683,11 @@ bool DistortionProfileConstructor::LoadDistortionProfile(std::string name){
 		radialBezierProfile->offsetX = config.offsetX;
 		radialBezierProfile->offsetY = config.offsetY;
 		radialBezierProfile->eyeRotationOffset = (float)config.eyeRotationOffset;
+		radialBezierProfile->maxFovOuter = (float)config.maxFovOuter;
+		radialBezierProfile->maxFovInner = (float)config.maxFovInner;
+		radialBezierProfile->maxFovTop = (float)config.maxFovTop;
+		radialBezierProfile->maxFovBottom = (float)config.maxFovBottom;
+		radialBezierProfile->clampToPanel = config.clampToPanel;
 		newProfile = radialBezierProfile;
 	}
 	else if (config.type == "Pimax"){
