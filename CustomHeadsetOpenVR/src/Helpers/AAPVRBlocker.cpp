@@ -8,7 +8,11 @@
 
 
 #ifdef PVR_EXISTS
-	#include "C:/Program Files/Pimax/Sdk/Include/PVR_API.h"
+	// Was an absolute path into an installed Pimax SDK
+	// ("C:/Program Files/Pimax/Sdk/Include/PVR_API.h"), which fails to build on
+	// a machine that only has the pinned ThirdParty/pvr submodule. PimaxCommon.h
+	// above already pulls this header in the same way, off the include path.
+	#include <PVR_API.h>
 #endif
 
 #include <windows.h>
