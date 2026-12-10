@@ -52,6 +52,9 @@ public:
 		haveSmoothedDiff = false;
 		smoothedDiff = {0.0, 0.0, 0.0};
 		lastVelocity = {0.0, 0.0, 0.0};
+		havePrevGyroY = false;
+		havePrevGyroXZ = false;
+		gyroDerivEma = {0.0, 0.0, 0.0};
 	}
 
 	void ResetCalibration() {
@@ -62,6 +65,9 @@ public:
 		gyroBlend = 0.0;
 		yAxisTrusted = true;
 		yMismatchCount = 0;
+		havePrevGyroXZ = false;
+		gyroDerivEma[0] = 0.0;
+		gyroDerivEma[2] = 0.0;
 	}
 
 	void Update(double timeSeconds, vr::HmdQuaternion_t& q, const pvrVector3f& pvrAngularVelocity, double outVelocity[3]) {
@@ -260,11 +266,52 @@ public:
 		double outY = (pvrValid && yAxisTrusted) ? py : (haveSmoothedDiff ? smoothedDiff[1] : 0.0);
 		double outZ = haveSmoothedDiff ? smoothedDiff[2] : 0.0;
 
+		// Compensate PVR's ~18-20 ms AngularVelocity low-pass lag on the smooth
+		// gyro channels using an EMA-filtered derivative (clamped for safety).
+		const double derivAlpha = 1.0 - std::exp(-dtLatest / kGyroLeadDerivTauSeconds);
+		if (pvrValid && yAxisTrusted) {
+			if (havePrevGyroY && dtLatest > 1e-4 && dtLatest < 0.05) {
+				const double rawDy = (py - prevGyro[1]) / dtLatest;
+				gyroDerivEma[1] += derivAlpha * (rawDy - gyroDerivEma[1]);
+				gyroDerivEma[1] = (std::max)(-kMaxGyroAccel, (std::min)(kMaxGyroAccel, gyroDerivEma[1]));
+			} else {
+				gyroDerivEma[1] = 0.0;
+			}
+			prevGyro[1] = py;
+			havePrevGyroY = true;
+			outY = py + kGyroLeadSeconds * gyroDerivEma[1];
+		} else {
+			havePrevGyroY = false;
+			gyroDerivEma[1] = 0.0;
+		}
+
 		if (pvrValid && calMag > 1e-6 && gyroBlend > 0.0) {
 			const double c = calCosSum / calMag;
 			const double s = calSinSum / calMag;
-			const double gyroX = c * px + s * pz;
-			const double gyroZ = -s * px + c * pz;
+			double gyroX = c * px + s * pz;
+			double gyroZ = -s * px + c * pz;
+			if (isLocked && gyroBlend >= 0.99) {
+				if (havePrevGyroXZ && dtLatest > 1e-4 && dtLatest < 0.05) {
+					const double rawDx = (gyroX - prevGyro[0]) / dtLatest;
+					const double rawDz = (gyroZ - prevGyro[2]) / dtLatest;
+					gyroDerivEma[0] += derivAlpha * (rawDx - gyroDerivEma[0]);
+					gyroDerivEma[2] += derivAlpha * (rawDz - gyroDerivEma[2]);
+					gyroDerivEma[0] = (std::max)(-kMaxGyroAccel, (std::min)(kMaxGyroAccel, gyroDerivEma[0]));
+					gyroDerivEma[2] = (std::max)(-kMaxGyroAccel, (std::min)(kMaxGyroAccel, gyroDerivEma[2]));
+				} else {
+					gyroDerivEma[0] = 0.0;
+					gyroDerivEma[2] = 0.0;
+				}
+				prevGyro[0] = gyroX;
+				prevGyro[2] = gyroZ;
+				havePrevGyroXZ = true;
+				gyroX += kGyroLeadSeconds * gyroDerivEma[0];
+				gyroZ += kGyroLeadSeconds * gyroDerivEma[2];
+			} else {
+				havePrevGyroXZ = false;
+				gyroDerivEma[0] = 0.0;
+				gyroDerivEma[2] = 0.0;
+			}
 			if (!haveSmoothedDiff) {
 				outX = gyroX;
 				outZ = gyroZ;
@@ -272,6 +319,10 @@ public:
 				outX += gyroBlend * (gyroX - outX);
 				outZ += gyroBlend * (gyroZ - outZ);
 			}
+		} else {
+			havePrevGyroXZ = false;
+			gyroDerivEma[0] = 0.0;
+			gyroDerivEma[2] = 0.0;
 		}
 
 		lastVelocity = {outX, outY, outZ};
@@ -300,6 +351,9 @@ private:
 	static constexpr double kMinCalWindowSeconds = 0.005;
 	static constexpr double kFallbackEmaTauSeconds = 0.006;
 	static constexpr double kGyroBlendSeconds = 0.025;
+	static constexpr double kGyroLeadSeconds = 0.018;
+	static constexpr double kGyroLeadDerivTauSeconds = 0.015;
+	static constexpr double kMaxGyroAccel = 150.0;
 	static constexpr double kMaxPlausibleAngularSpeed = 40.0;
 	static constexpr double kMinCalSpeed = 0.15;
 	static constexpr double kLockWeight = 2.0;
@@ -320,6 +374,132 @@ private:
 	double gyroBlend = 0.0;
 	bool yAxisTrusted = true;
 	int yMismatchCount = 0;
+	bool havePrevGyroY = false;
+	bool havePrevGyroXZ = false;
+	std::array<double, 3> prevGyro = {0.0, 0.0, 0.0};
+	std::array<double, 3> gyroDerivEma = {0.0, 0.0, 0.0};
+};
+
+// Derives smooth world-space linear velocity (m/s) from PVR positions.
+// PVR's HeadPose.LinearVelocity over-scales sideways velocity (~1.8-2.2x)
+// during yaw turns, causing SteamVR positional prediction to overshoot on
+// nearby UI such as the SteamVR menu.
+class LinearVelocityEstimator {
+public:
+	void Reset() {
+		count = 0;
+		head = 0;
+		haveSmoothed = false;
+		smoothed = {0.0, 0.0, 0.0};
+		lastVelocity = {0.0, 0.0, 0.0};
+	}
+
+	void Update(double timeSeconds, const double position[3], double outVelocity[3]) {
+		if (!std::isfinite(timeSeconds) ||
+			!std::isfinite(position[0]) || !std::isfinite(position[1]) || !std::isfinite(position[2])) {
+			Reset();
+			outVelocity[0] = outVelocity[1] = outVelocity[2] = 0.0;
+			return;
+		}
+
+		double dtLatest = 0.002;
+		if (count > 0) {
+			const Sample& latest = samples[head];
+			dtLatest = timeSeconds - latest.t;
+			if (dtLatest < -0.1 || dtLatest > 0.1) {
+				Reset();
+				dtLatest = 0.002;
+			} else if (dtLatest <= 1e-6) {
+				outVelocity[0] = lastVelocity[0];
+				outVelocity[1] = lastVelocity[1];
+				outVelocity[2] = lastVelocity[2];
+				return;
+			}
+		}
+
+		const Sample* ref = nullptr;
+		if (count > 0) {
+			for (size_t i = 0; i < count; ++i) {
+				const size_t idx = (head + kCapacity - i) % kCapacity;
+				const double dt = timeSeconds - samples[idx].t;
+				if (dt > 0.1) {
+					break;
+				}
+				ref = &samples[idx];
+				if (dt >= kTargetWindowSeconds) {
+					break;
+				}
+			}
+		}
+
+		double vx = 0.0, vy = 0.0, vz = 0.0;
+		bool haveDiff = false;
+		bool discontinuous = false;
+		if (ref) {
+			const double dt = timeSeconds - ref->t;
+			if (dt > 1e-4) {
+				vx = (position[0] - ref->p[0]) / dt;
+				vy = (position[1] - ref->p[1]) / dt;
+				vz = (position[2] - ref->p[2]) / dt;
+				const double speedSq = vx * vx + vy * vy + vz * vz;
+				if (speedSq > kMaxPlausibleLinearSpeed * kMaxPlausibleLinearSpeed) {
+					discontinuous = true;
+				} else {
+					haveDiff = true;
+				}
+			}
+		}
+
+		if (discontinuous) {
+			Reset();
+		}
+
+		if (count == 0) {
+			head = 0;
+			count = 1;
+		} else {
+			head = (head + 1) % kCapacity;
+			if (count < kCapacity) {
+				++count;
+			}
+		}
+		samples[head] = {timeSeconds, {position[0], position[1], position[2]}};
+
+		if (haveDiff) {
+			if (!haveSmoothed) {
+				smoothed = {vx, vy, vz};
+				haveSmoothed = true;
+			} else {
+				const double alpha = 1.0 - std::exp(-dtLatest / kEmaTauSeconds);
+				smoothed[0] += alpha * (vx - smoothed[0]);
+				smoothed[1] += alpha * (vy - smoothed[1]);
+				smoothed[2] += alpha * (vz - smoothed[2]);
+			}
+		}
+
+		lastVelocity = haveSmoothed ? smoothed : std::array<double, 3>{0.0, 0.0, 0.0};
+		outVelocity[0] = lastVelocity[0];
+		outVelocity[1] = lastVelocity[1];
+		outVelocity[2] = lastVelocity[2];
+	}
+
+private:
+	struct Sample {
+		double t;
+		std::array<double, 3> p;
+	};
+
+	static constexpr size_t kCapacity = 16;
+	static constexpr double kTargetWindowSeconds = 0.010;
+	static constexpr double kEmaTauSeconds = 0.010;
+	static constexpr double kMaxPlausibleLinearSpeed = 10.0;
+
+	std::array<Sample, kCapacity> samples = {};
+	size_t count = 0;
+	size_t head = 0;
+	bool haveSmoothed = false;
+	std::array<double, 3> smoothed = {0.0, 0.0, 0.0};
+	std::array<double, 3> lastVelocity = {0.0, 0.0, 0.0};
 };
 
 // A driver for Pimax Crystal controllers.
@@ -899,6 +1079,7 @@ void PimaxSlamDriver::PvrTrackingThread() {
 	bool hasRecentered = false;
 	double trackingSinceTime = 0;
 	LocalAngularVelocityEstimator headAngularVelocity;
+	LinearVelocityEstimator headLinearVelocity;
 
 	while (true) {
 		WaitForSingleObject(timer, 100);
@@ -946,9 +1127,11 @@ void PimaxSlamDriver::PvrTrackingThread() {
 				pose.qRotation.z = trackingState.HeadPose.ThePose.Orientation.z;
 				pose.qRotation.w = trackingState.HeadPose.ThePose.Orientation.w;
 
-				pose.vecVelocity[0] = trackingState.HeadPose.LinearVelocity.x;
-				pose.vecVelocity[1] = trackingState.HeadPose.LinearVelocity.y;
-				pose.vecVelocity[2] = trackingState.HeadPose.LinearVelocity.z;
+				if (trackingState.HeadPose.StatusFlags & pvrStatus_PositionTracked) {
+					headLinearVelocity.Update(trackingState.HeadPose.TimeInSeconds, pose.vecPosition, pose.vecVelocity);
+				} else {
+					headLinearVelocity.Reset();
+				}
 
 				headAngularVelocity.Update(trackingState.HeadPose.TimeInSeconds, pose.qRotation, trackingState.HeadPose.AngularVelocity, pose.vecAngularVelocity);
 
@@ -958,9 +1141,11 @@ void PimaxSlamDriver::PvrTrackingThread() {
 				pose.result = vr::TrackingResult_Running_OK;
 			} else {
 				headAngularVelocity.Reset();
+				headLinearVelocity.Reset();
 			}
 			if (justRecentered) {
 				headAngularVelocity.Reset();
+				headLinearVelocity.Reset();
 			}
 			vr::VRServerDriverHost()->TrackedDevicePoseUpdated(deviceIndex, pose, sizeof(pose));
 		}
