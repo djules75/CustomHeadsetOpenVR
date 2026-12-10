@@ -393,6 +393,90 @@ bool PopulateBuiltInDistortionProfiles(){
 	};
 	builtInDistortionProfiles[crystalSuperOledLikePimax.name] = crystalSuperOledLikePimax;
 	
+	{
+		const std::vector<double> uoledCameraCurve = {
+			0.00, 0.000,
+			2.50, 6.400,
+			5.00, 12.80,
+			10.0, 25.50,
+			15.0, 38.00,
+			20.0, 50.23,
+			25.0, 62.05,
+			30.0, 73.35,
+			35.0, 84.10,
+			40.0, 94.20,
+			45.0, 103.25,
+			50.0, 111.1,
+			52.5, 114.3,
+			55.0, 117.3,
+		};
+
+		DistortionProfileConfig csPureClean = {};
+		csPureClean.name = "CS uOLED 1 - Pure Clean";
+		csPureClean.device = {"CrystalSuperMicroOLED"};
+		csPureClean.modifiedTime = 0;
+		csPureClean.description = "Pure zero-distortion full-panel profile: SBoys3 camera-calibrated curve + dense CA, offsetX -2.5, offsetY 0.0 (flat horizon), 1.5 deg net cant (-1.5), and clampToPanel=true to eliminate off-panel pixel waste and asymmetric aspect inflation with zero black ears.";
+		csPureClean.author = "Custom (djules75)";
+		csPureClean.creationDate = 1796786500.0;
+		csPureClean.type = "RadialBezier";
+		csPureClean.distortions = uoledCameraCurve;
+		csPureClean.distortionsRed = crystalSuperOledLikePimax.distortionsRed;
+		csPureClean.distortionsBlue = crystalSuperOledLikePimax.distortionsBlue;
+		csPureClean.offsetX = -2.5f;
+		csPureClean.offsetY = 0.0f;
+		csPureClean.eyeRotationOffset = -1.5;
+		csPureClean.clampToPanel = true;
+		builtInDistortionProfiles[csPureClean.name] = csPureClean;
+
+		DistortionProfileConfig csAsymTrim = csPureClean;
+		csAsymTrim.name = "CS uOLED 2 - Asym Trim 45";
+		csAsymTrim.description = "Asymmetric Trim (zero distortion): Same optically accurate Profile 1 curve (offsetY 0.0), keeps 100% physical nasal stereo overlap while trimming only the outer monocular wing to 45 deg and vertical to 41.0/41.0 deg for ~33% fewer 1:1 pixels at identical center PPD.";
+		csAsymTrim.creationDate = 1796786501.0;
+		csAsymTrim.maxFovOuter = 45.0;
+		csAsymTrim.maxFovTop = 41.0;
+		csAsymTrim.maxFovBottom = 41.0;
+		builtInDistortionProfiles[csAsymTrim.name] = csAsymTrim;
+
+		DistortionProfileConfig csAsymTight = csPureClean;
+		csAsymTight.name = "CS uOLED 3 - Asym Tight 41";
+		csAsymTight.description = "Asymmetric Tight (zero distortion, max efficiency): Same optically accurate Profile 1 curve (offsetY 0.0), keeps 100% binocular overlap across the full 85 deg HFOV (maxFovOuter 41.0, maxFovInner 44.0) and symmetric vertical 38.5/38.5 deg for ~45% fewer 1:1 pixels at identical center PPD.";
+		csAsymTight.creationDate = 1796786502.0;
+		csAsymTight.maxFovOuter = 41.0;
+		csAsymTight.maxFovInner = 44.0;
+		csAsymTight.maxFovTop = 38.5;
+		csAsymTight.maxFovBottom = 38.5;
+		builtInDistortionProfiles[csAsymTight.name] = csAsymTight;
+
+		DistortionProfileConfig daPureClean = csPureClean;
+		daPureClean.name = "DA 1 - Pure Clean";
+		daPureClean.device = {"DreamAir"};
+		daPureClean.description = "[Untested on Dream Air hardware] Pure zero-distortion full-panel profile for Dream Air: SBoys3 camera-calibrated curve + dense Dream Air CA, offsetX -2.5, offsetY 0.0, 1.5 deg net cant (-0.5 offset from 2.0 base), and clampToPanel=true to eliminate off-panel pixel waste and asymmetric aspect inflation.";
+		daPureClean.creationDate = 1796865800.0;
+		daPureClean.distortionsRed = dreamAirLikePimax.distortionsRed;
+		daPureClean.distortionsBlue = dreamAirLikePimax.distortionsBlue;
+		daPureClean.eyeRotationOffset = -0.5;
+		builtInDistortionProfiles[daPureClean.name] = daPureClean;
+
+		DistortionProfileConfig daAsymTrim = daPureClean;
+		daAsymTrim.name = "DA 2 - Asym Trim 45";
+		daAsymTrim.description = "[Untested on Dream Air hardware] Asymmetric Trim (zero distortion) for Dream Air: Same camera-calibrated curve (offsetY 0.0, 1.5 deg net cant), keeps 100% physical nasal stereo overlap while trimming only the outer monocular wing to 45 deg and vertical to 41.0/41.0 deg for ~33% fewer 1:1 pixels at identical center PPD.";
+		daAsymTrim.creationDate = 1796865801.0;
+		daAsymTrim.maxFovOuter = 45.0;
+		daAsymTrim.maxFovTop = 41.0;
+		daAsymTrim.maxFovBottom = 41.0;
+		builtInDistortionProfiles[daAsymTrim.name] = daAsymTrim;
+
+		DistortionProfileConfig daAsymTight = daPureClean;
+		daAsymTight.name = "DA 3 - Asym Tight 41";
+		daAsymTight.description = "[Untested on Dream Air hardware] Asymmetric Tight (zero distortion, max efficiency) for Dream Air: Same camera-calibrated curve (offsetY 0.0, 1.5 deg net cant), keeps 100% binocular overlap across the full 85 deg HFOV (maxFovOuter 41.0, maxFovInner 44.0) and symmetric vertical 38.5/38.5 deg for ~45% fewer 1:1 pixels at identical center PPD.";
+		daAsymTight.creationDate = 1796865802.0;
+		daAsymTight.maxFovOuter = 41.0;
+		daAsymTight.maxFovInner = 44.0;
+		daAsymTight.maxFovTop = 38.5;
+		daAsymTight.maxFovBottom = 38.5;
+		builtInDistortionProfiles[daAsymTight.name] = daAsymTight;
+	}
+	
 	DistortionProfileConfig crystalSuperBad = {};
 	crystalSuperBad.name = "Crystal Super Bad";
 	crystalSuperBad.device = {"CrystalSuper50PPD", "CrystalSuper57PPD", "CrystalSuperUltrawide"};
